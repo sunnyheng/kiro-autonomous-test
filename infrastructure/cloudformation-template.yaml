@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS IoT Backend Infrastructure - Equivalent to Azure IoT Hub Backend'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: iot-backend
+    Description: Project name for resource naming
+  
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Environment name
+
+Resources:
+  # S3 Bucket for Scenario Data (replaces Azure Blob Storage)
+  ScenarioDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-scenario-data-${Environment}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+
+  # DynamoDB Table for User Data (replaces MongoDB user collection)
+  UserTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-users-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # DynamoDB Table for Deleted Messages (replaces MongoDB resend_message collection)
+  DeletedMessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-deleted-messages-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: device_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+        - AttributeName: device_id
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # DynamoDB Table for Square Purchase Info (replaces MongoDB square_buy collection)
+  SquareBuyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-square-buy-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # DynamoDB Table for Square Purchase Count (replaces MongoDB square_count collection)
+  SquareCountTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-square-count-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: square_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: square_id
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # IAM Role for Lambda Function
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: IoTBackendPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ScenarioDataBucket.Arn
+                  - !Sub '${ScenarioDataBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt UserTable.Arn
+                  - !GetAtt DeletedMessagesTable.Arn
+                  - !GetAtt SquareBuyTable.Arn
+                  - !GetAtt SquareCountTable.Arn
+              - Effect: Allow
+                Action:
+                  - iot:Publish
+                  - iot:GetThingShadow
+                  - iot:UpdateThingShadow
+                  - iot:DeleteThingShadow
+                  - iot:DescribeThing
+                Resource: '*'
+
+  # Lambda Function for IoT Message Processing
+  IoTMessageProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-message-processor-${Environment}'
+      Runtime: python3.11
+      Handler: lambda_handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          S3_BUCKET_NAME: !Ref ScenarioDataBucket
+          DYNAMODB_TABLE_USER: !Ref UserTable
+          DYNAMODB_TABLE_DELETED: !Ref DeletedMessagesTable
+          DYNAMODB_TABLE_SQUARE_BUY: !Ref SquareBuyTable
+          DYNAMODB_TABLE_SQUARE_COUNT: !Ref SquareCountTable
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          # Placeholder - deploy actual code via deployment package
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Placeholder'}
+
+  # Lambda Permission for IoT Core to invoke function
+  IoTInvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IoTMessageProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # IoT Topic Rule to trigger Lambda (replaces Azure Event Hub consumer)
+  IoTDeviceMessageRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: !Sub '${ProjectName}_device_messages_${Environment}'
+      TopicRulePayload:
+        Description: Route device messages to Lambda for processing
+        Sql: "SELECT *, topic() as topic, timestamp() as timestamp FROM 'device/+/data'"
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt IoTMessageProcessorFunction.Arn
+        ErrorAction:
+          CloudWatchLogs:
+            LogGroupName: !Ref IoTRuleErrorLogGroup
+            RoleArn: !GetAtt IoTRuleErrorLogRole.Arn
+        RuleDisabled: false
+
+  # CloudWatch Log Group for IoT Rule Errors
+  IoTRuleErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/iot/rules/${ProjectName}-${Environment}'
+      RetentionInDays: 30
+
+  # IAM Role for IoT Rule Error Logging
+  IoTRuleErrorLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: iot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IoTRuleErrorLogPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt IoTRuleErrorLogGroup.Arn
+
+  # CloudWatch Log Group for Lambda
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-message-processor-${Environment}'
+      RetentionInDays: 14
+
+Outputs:
+  S3BucketName:
+    Description: S3 bucket for scenario data
+    Value: !Ref ScenarioDataBucket
+    Export:
+      Name: !Sub '${ProjectName}-bucket-${Environment}'
+
+  UserTableName:
+    Description: DynamoDB table for user data
+    Value: !Ref UserTable
+    Export:
+      Name: !Sub '${ProjectName}-user-table-${Environment}'
+
+  LambdaFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt IoTMessageProcessorFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-lambda-arn-${Environment}'
+
+  IoTTopicRuleName:
+    Description: IoT Topic Rule name
+    Value: !Ref IoTDeviceMessageRule
+    Export:
+      Name: !Sub '${ProjectName}-iot-rule-${Environment}'
